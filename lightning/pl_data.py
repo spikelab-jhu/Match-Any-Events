@@ -1,5 +1,6 @@
 import os
 import math
+import numpy as np
 from collections import abc
 from loguru import logger
 from torch.utils.data.dataset import Dataset
@@ -14,11 +15,13 @@ from torch.utils.data import (
     Dataset,
     DataLoader,
     ConcatDataset,
+    Subset,
     DistributedSampler,
     RandomSampler,
     dataloader
 )
 from dataset.data_loader import Heteromatch_dataloader, MegaDepthDataset
+from dataset.sampler import RandomConcatSampler
 import os
 from torch.utils.data import DataLoader, ConcatDataset
 import pytorch_lightning as pl
@@ -119,17 +122,36 @@ class MatchingDataModule(pl.LightningDataModule):
         # Concat all datasets
         self.train_dataset = ConcatDataset(train_dataset)
         self.test_dataset = ConcatDataset(test_dataset)
+        val_pairs = getattr(args, 'val_pairs', 0)
+        if 0 < val_pairs < len(self.test_dataset):
+            # a fixed random subset of the test pairs
+            idx = np.random.default_rng(0).choice(len(self.test_dataset), size=val_pairs, replace=False)
+            self.test_dataset = Subset(self.test_dataset, sorted(idx.tolist()))
        
 
         print("Total length of train dataset:", len(self.train_dataset))
         print("Total length of test dataset:", len(self.test_dataset))
 
     def train_dataloader(self):
+        t = self.config.TRAINER
+        if t.DATA_SAMPLER == 'scene_balance' and self.args.train_mega:
+            # N_SAMPLES_PER_SUBSET pairs from each MegaDepth scene per epoch, as LoFTR
+            sampler = RandomConcatSampler(self.train_dataset, t.N_SAMPLES_PER_SUBSET, t.SB_SUBSET_SAMPLE_REPLACEMENT,
+                                          t.SB_SUBSET_SHUFFLE, t.SB_REPEAT, t.SEED)
+        elif t.DATA_SAMPLER == 'random':
+            sampler = RandomSampler(self.train_dataset, replacement=t.RDM_REPLACEMENT, num_samples=t.RDM_NUM_SAMPLES)
+        elif t.DATA_SAMPLER in ('normal', 'scene_balance'):  # every pair once per epoch, shuffled
+            sampler = None
+        else:
+            raise ValueError(f'unknown TRAINER.DATA_SAMPLER {t.DATA_SAMPLER}')
+        logger.info(f'train sampler: {type(sampler).__name__ if sampler else "shuffle"}, '
+                    f'{len(sampler) if sampler else len(self.train_dataset)} pairs per epoch')
         return DataLoader(
             self.train_dataset,
             batch_size=self.args.batch_size,
             num_workers=self.args.num_workers,
-            shuffle=True,
+            shuffle=sampler is None,
+            sampler=sampler,
             pin_memory=True,
         )
 
@@ -137,7 +159,8 @@ class MatchingDataModule(pl.LightningDataModule):
         return DataLoader(
             self.test_dataset,
             batch_size=self.args.batch_size,
-            num_workers=self.args.num_workers,
+            # fewer workers: validation runs while the training workers stay alive
+            num_workers=min(self.args.num_workers, 4),
             shuffle=False,
             pin_memory=True,
         )

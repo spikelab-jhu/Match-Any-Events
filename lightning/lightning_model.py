@@ -8,7 +8,6 @@ import torch
 import numpy as np
 import pytorch_lightning as pl
 from matplotlib import pyplot as plt
-from .tb_visualize_data import visualize_tb_lightning
 from utils.homographies import batch_h_augumentation
 from model import MatchAnyEvents
 from model.utils.supervision import compute_supervision_coarse, compute_supervision_fine
@@ -51,26 +50,33 @@ class PL_MatchAnyEvents(pl.LightningModule):
         self.profiler = profiler #or PassThroughProfiler()
         self.n_vals_plot = max(config.TRAINER.N_VAL_PAIRS_TO_PLOT // config.TRAINER.WORLD_SIZE, 1)
 
-        self.matcher = MatchAnyEvents(config=_config['mae'], profiler=self.profiler)
+        if _config['mae']['pe']['train_res'] is None:  # training resolution for the RoPE periods
+            _config['mae']['pe']['train_res'] = _config['res']
+
+        # without a checkpoint, the ViTs start from DINOv3
+        self.matcher = MatchAnyEvents(config=_config['mae'], profiler=self.profiler, init_weight=not pretrained_ckpt)
         self.loss = Loss(_config)
 
         # Pretrained weights
         if pretrained_ckpt:
             checkpoint = torch.load(pretrained_ckpt, map_location='cpu')
-            
-            if str(pretrained_ckpt).endswith('.ckpt'):
-                state_dict = checkpoint['state_dict']
-            elif str(pretrained_ckpt).endswith('.pth'):
-                state_dict = checkpoint
-            else:
-                state_dict = checkpoint.get('state_dict', checkpoint)
+            state_dict = checkpoint.get('state_dict', checkpoint)  # Lightning checkpoint or weights only
+            state_dict = {k[len('matcher.'):] if k.startswith('matcher.') else k: v for k, v in state_dict.items()}
 
             # Print all parameter names
             # for name, param in list(state_dict.items()):
             #     print(name)
-                
-            msg = self.matcher.load_state_dict(state_dict, strict=False)
-            logger.info(f"Load '{pretrained_ckpt}' as pretrained checkpoint")
+
+            if self.matcher.image_event and not any(k.startswith('image_backbone.') for k in state_dict):
+                # image-event model from an event-event checkpoint: the image ViT starts from DINOv3
+                missing, unexpected = self.matcher.load_state_dict(state_dict, strict=False)
+                assert not unexpected and all(k.startswith(('image_backbone.', 'linear_image.')) for k in missing), \
+                    f'{pretrained_ckpt} does not fit: missing {missing}, unexpected {unexpected}'
+                self.matcher.init_image_backbone(_config['mae']['image_backbone_init'])
+                logger.info(f"Load '{pretrained_ckpt}' (event-event) as pretrained checkpoint, image ViT from DINOv3")
+            else:
+                self.matcher.load_state_dict(state_dict, strict=True)
+                logger.info(f"Load '{pretrained_ckpt}' as pretrained checkpoint")
         
 
         # Testing
@@ -83,7 +89,8 @@ class PL_MatchAnyEvents(pl.LightningModule):
     def configure_optimizers(self):
 
         optimizer = build_optimizer(self, self.config)
-        scheduler = build_scheduler(self.config, optimizer)
+        total_steps = self.trainer.estimated_stepping_batches if self.config.TRAINER.SCHEDULER == 'WSD' else None
+        scheduler = build_scheduler(self.config, optimizer, total_steps)
         return [optimizer], [scheduler]
     
 
@@ -100,7 +107,7 @@ class PL_MatchAnyEvents(pl.LightningModule):
                     (self.trainer.global_step / self.config.TRAINER.WARMUP_STEP) * \
                     abs(self.config.TRAINER.TRUE_LR - base_lr)
                 for pg in optimizer.param_groups:
-                    pg['lr'] = lr
+                    pg['lr'] = lr * pg.get('lr_mult', 1.0)  # TRAINER.BACKBONE_LR_MULT
             elif self.config.TRAINER.WARMUP_TYPE == 'constant':
                 pass
             else:
@@ -111,13 +118,14 @@ class PL_MatchAnyEvents(pl.LightningModule):
         optimizer.zero_grad()
     
     def _trainval_inference(self, batch):
+        amp_dtype = torch.bfloat16 if self.config.MAE.AMP_DTYPE == 'bf16' else torch.float16
 
         with self.profiler.profile("Compute coarse supervision"):
             with torch.autocast(enabled=False, device_type='cuda'):
                 compute_supervision_coarse(batch, self.config)
         
         with self.profiler.profile("MAE"):
-            with torch.autocast(enabled=self.config.MAE.MP, device_type='cuda'):
+            with torch.autocast(enabled=self.config.MAE.MP, dtype=amp_dtype, device_type='cuda'):
                 self.matcher(batch)
         
         with self.profiler.profile("Compute fine supervision"):
@@ -125,7 +133,7 @@ class PL_MatchAnyEvents(pl.LightningModule):
                 compute_supervision_fine(batch, self.config, self.logger)
             
         with self.profiler.profile("Compute losses"):
-            with torch.autocast(enabled=self.config.MAE.MP, device_type='cuda'):
+            with torch.autocast(enabled=self.config.MAE.MP, dtype=amp_dtype, device_type='cuda'):
                 self.loss(batch)
     
     def _compute_metrics(self, batch):
@@ -150,9 +158,14 @@ class PL_MatchAnyEvents(pl.LightningModule):
 
         self._trainval_inference(batch)
 
-        with torch.no_grad():
-            if self.trainer.global_rank == 0 and self.global_step % self.trainer.log_every_n_steps == 0:
-                visualize_tb_lightning(self.logger, batch, self.global_step, train=True, scale=self.config.MAE.RESOLUTION[0], num_bins=self.config.NUM_BINS)
+        # training losses every 100 steps
+        if self.trainer.global_rank == 0 and self.global_step % 100 == 0:
+            scalars = {'loss': batch['loss'].item(), **{k: float(v) for k, v in batch['loss_scalars'].items()}}
+            for k, v in scalars.items():
+                self.logger.experiment.add_scalar(f'train/{k}', v, self.global_step)
+            lr = self.trainer.optimizers[0].param_groups[0]['lr']
+            logger.info(f'epoch {self.current_epoch} step {self.global_step} lr {lr:.3g} '
+                        + ' '.join(f'{k} {v:.4f}' for k, v in scalars.items()))
 
         return {'loss': batch['loss']}
 

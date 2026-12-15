@@ -371,6 +371,24 @@ class MegaDepthDataset(Dataset):
         # depth[depth>1e3] = torch.inf
         return event, image, pose, depth, K
 
+    def fit_to_train_res(self, x, K, train):
+        """
+        Crop one view's frames x [C, H, W] to train_res and shift the principal point of K: random crop in training,
+        centre crop otherwise. Frames smaller than train_res are resized.
+        """
+        (H, W), (h, w) = x.shape[-2:], self.train_res
+        if H < h or W < w:
+            x = F.interpolate(x[None].float(), size=self.train_res, mode='nearest')[0]
+            return x, torch.tensor([[w / W], [h / H], [1.0]]) * K
+        if train:
+            y0, x0 = torch.randint(0, H - h + 1, (1,)).item(), torch.randint(0, W - w + 1, (1,)).item()
+        else:
+            y0, x0 = (H - h) // 2, (W - w) // 2
+        K = K.clone()
+        K[0, 2] -= x0
+        K[1, 2] -= y0
+        return x[:, y0:y0 + h, x0:x0 + w], K
+
     def __getitem__(self, idx):
         (idx0, idx1), _, _ = self.pair_infos[idx]
 
@@ -391,32 +409,11 @@ class MegaDepthDataset(Dataset):
         T_0to1 = T1 @ torch.inverse(T0)[:4, :4]  # (4, 4)
         T_1to0 = T_0to1.inverse()
 
-        data_stack = torch.cat([
-            image.unsqueeze(0), image_paired.unsqueeze(0), depth1.unsqueeze(0), depth0.unsqueeze(0), event, event_paired
-        ],dim=0)
-        data_resized = F.interpolate(data_stack.unsqueeze(0).float(),
-                                size=self.train_res,
-                                mode='nearest'
-                                ).squeeze(0)
-        event = data_resized[4:4+self.num_bins*2]
-        event_paired = data_resized[4+self.num_bins*2:]
-        image = data_resized[0].unsqueeze(0)
-        image_paired = data_resized[1].unsqueeze(0)
-        depth1 = data_resized[2]
-        depth0 = data_resized[3]
-            
-        K_0 = torch.tensor([
-            [1.0 * self.train_res[1]/self.resolution[1]],
-            [1.0 * self.train_res[0]/self.resolution[0]],
-            [1.0]
-        ])*K_0
-        K_1 = torch.tensor([
-            [1.0 * self.train_res[1]/self.resolution[1]],
-            [1.0 * self.train_res[0]/self.resolution[0]],
-            [1.0]
-        ])*K_1
-        K_0[-1,-1]=1
-        K_0[-1,-1]=1
+        # view 0: image, depth0, event_paired, K_0; view 1: image_paired, depth1, event, K_1
+        view0, K_0 = self.fit_to_train_res(torch.cat([image[None], depth0[None], event_paired]), K_0, train)
+        view1, K_1 = self.fit_to_train_res(torch.cat([image_paired[None], depth1[None], event]), K_1, train)
+        image, depth0, event_paired = view0[:1], view0[1], view0[2:]
+        image_paired, depth1, event = view1[:1], view1[1], view1[2:]
 
 
         data = {

@@ -1,4 +1,26 @@
+import torch
 import torch.nn as nn
+import torch.nn.functional as F
+
+
+def resample(x, size, mode):
+    """
+    Bilinear resize of cell-centred feature maps x [N, C, h, w] to size (H, W), keeping each feature on its pixel.
+    Args:
+        mode: 'centres': align_corners=False, between two cell-centred grids
+              'stride2': x is the output of a 3x3 stride-2 padding-1 conv on a grid of size (H, W): cell k sits on input cell 2k
+    """
+    if mode == 'centres':
+        return F.interpolate(x, size=size, mode='bilinear', align_corners=False)
+    if mode == 'stride2':
+        (H, W), (h, w) = size, x.shape[-2:]
+        assert (h, w) == ((H - 1) // 2 + 1, (W - 1) // 2 + 1), f'{h}x{w} is not a stride-2 conv output of {H}x{W}'
+        # append one edge cell, align_corners=True to 2 * (h + 1) - 1, then crop
+        x = torch.cat([x, x[..., -1:, :]], dim=-2)
+        x = torch.cat([x, x[..., -1:]], dim=-1)
+        x = F.interpolate(x, size=(2 * h + 1, 2 * w + 1), mode='bilinear', align_corners=True)
+        return x[..., :H, :W]
+    raise ValueError(f'resample mode {mode}: centres or stride2')
 
 
 def _make_scratch(in_shape, out_shape, groups=1, expand=False):
@@ -119,6 +141,7 @@ class FeatureFusionBlock(nn.Module):
         self.skip_add = nn.quantized.FloatFunctional()
 
         self.size=size
+        self.resample = 'centres'  # resample mode of the output, set by DPTHead
 
     def forward(self, *xs, size=None):
         """Forward pass.
@@ -141,8 +164,8 @@ class FeatureFusionBlock(nn.Module):
         else:
             modifier = {"size": size}
 
-        output = nn.functional.interpolate(output, **modifier, mode="bilinear", align_corners=self.align_corners)
-        
+        output = resample(output, modifier.get('size') or [2 * s for s in output.shape[-2:]], self.resample)
+
         output = self.out_conv(output)
 
         return output

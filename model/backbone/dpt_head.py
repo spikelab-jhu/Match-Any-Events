@@ -14,7 +14,7 @@ from typing import List, Dict, Tuple, Union
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from .dpt_blocks import FeatureFusionBlock, _make_scratch
+from .dpt_blocks import FeatureFusionBlock, _make_scratch, resample
 
 def _make_fusion_block(features, use_bn, size=None):
     return FeatureFusionBlock(
@@ -85,6 +85,7 @@ class DPTHead(nn.Module):
         self.scratch.refinenet2 = _make_fusion_block(features, use_bn)
         self.scratch.refinenet3 = _make_fusion_block(features, use_bn)
         self.scratch.refinenet4 = _make_fusion_block(features, use_bn)
+        self.scratch.refinenet4.resample = 'stride2'  # from the stride-2 conv (resize_layers[3]) back to the token grid
         
 
         # FIXME: layer dim
@@ -136,7 +137,7 @@ class DPTHead(nn.Module):
         path_1 = self.scratch.refinenet1(path_2, layer_1_rn)
         
         out = self.scratch.output_conv1(path_1)
-        out = F.interpolate(out, (int(final_h), int(final_w)), mode="bilinear", align_corners=True).contiguous()
+        out = resample(out, (int(final_h), int(final_w)), 'centres').contiguous()
         # print(path_1.shape)
         out = self.scratch.output_conv2(out)
         

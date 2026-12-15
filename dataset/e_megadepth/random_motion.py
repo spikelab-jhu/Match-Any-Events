@@ -148,6 +148,6 @@ if __name__ == "__main__":
     
     # show a few sample frames
     for i in range(0, len(frames), 1):
-        cv2.imwrite("./dataset/megadepth/test_frame/frame%05i.png"%i, frames[i])
+        cv2.imwrite("./dataset/e_megadepth/test_frame/frame%05i.png"%i, frames[i])
     #     cv2.waitKey(100)
     # cv2.destroyAllWindows()

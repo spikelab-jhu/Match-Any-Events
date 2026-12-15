@@ -15,14 +15,29 @@ import math
 import copy
 
 class MatchAnyEvents(nn.Module):
-    def __init__(self, config, profiler=None):
+    def __init__(self, config, profiler=None, init_weight=False):
+        """
+        Args:
+            init_weight: initialize the ViTs from DINOv3's weights (training without a checkpoint)
+        """
         super().__init__()
 
         self.config = config
         self.profiler = profiler
       
-        self.event_backbone = DinoDPT(amp=False, init_weight=False, config=config['dino'])
-        self.coarse_transformer = LocalFeatureTransformer(config)
+        # positional encoding (MAE.PE) with the training grid in patches
+        pe = dict(config['pe'], train_grid=[r // config['resolution'][0] for r in config['pe']['train_res']])
+        self.event_backbone = DinoDPT(amp=False, init_weight=init_weight, config=config['dino'], pe=pe,
+                                      n_storage_tokens=config['dino']['n_storage_tokens'])
+        self.image_event = config['image_event']
+        if self.image_event:
+            # image-event matching: view 0 is a grey frame with its own ViT and projection, the DPT head is shared
+            self.image_backbone = DinoDPT(amp=False, init_weight=False, config=dict(config['dino'], in_chan=1), pe=pe,
+                                          dpt=False, n_storage_tokens=4)
+            self.linear_image = nn.Sequential(
+                nn.Linear(config['dino']['dim'], config['coarse']['d_model'], bias=False),
+            )
+        self.coarse_transformer = LocalFeatureTransformer(config, pe)
         self.coarse_matching = CoarseMatching(config['match_coarse'])
         self.linear = nn.Sequential(
             nn.Linear(config['dino']['dim'], config['coarse']['d_model'], bias=False),
@@ -31,7 +46,7 @@ class MatchAnyEvents(nn.Module):
         self.fine_preprocess = FinePreprocess(config)
         self.fine_matching = FineMatching(config)
         self.tam = build_temporal_phrase(config)
-        self.est = EventSpatialTransformer(config['est'])
+        self.est = EventSpatialTransformer(config['est'], pe)
 
         # self.token_pruning_in_dim = config['dino']['dim']
         # prior_prob = 0.01
@@ -54,6 +69,13 @@ class MatchAnyEvents(nn.Module):
         # self.act_manage_est1 = Manager(epsilon=0.25, score_mlp=self.pruning_predicters) 
         self.act_manage_est0 = None  
         self.act_manage_est1 = None
+
+        if self.image_event and init_weight:
+            self.init_image_backbone(config['image_backbone_init'])
+
+    def init_image_backbone(self, path):
+        """Initialize the image ViT from DINOv3's weights (MAE.IMAGE_BACKBONE_INIT)."""
+        self.image_backbone.load_dinov3_grey_weights(path)
 
     
     def event_early_stage(self, feat_c, Ts, mask = None, token_manager = None, bias = None):
@@ -82,7 +104,16 @@ class MatchAnyEvents(nn.Module):
         })
 
 
-        if self.config['architecture']== 'TAg':
+        if self.config['architecture'] == 'TAg' and self.image_event:
+            assert data['image'].shape[1] == 1, f"image-event matching takes a grey frame as view 0, got {tuple(data['image'].shape)}"
+            # view 0: grey frame through the image ViT
+            feat_c0, feat_inter0 = self.image_backbone(self.image_backbone.patch_embedding(data['image']))
+            # view 1: event voxel through the EST and the event ViT
+            ret_dict1 = self.event_backbone.patch_embedding(event_bb_input.reshape(-1, 2, H_e, W_e))
+            ret_dict1, attn = self.event_early_stage(ret_dict1.permute(0,3,1,2), self.config['est']['seq_len'])
+            feat_c1, feat_inter1 = self.event_backbone(ret_dict1.permute(0,2,3,1))
+
+        elif self.config['architecture']== 'TAg':
             event_bb_input = event_bb_input.reshape(-1, 2, H_e, W_e)
             input = torch.cat([data['image'].reshape(-1, 2, H_e, W_e), event_bb_input], dim=0)
     
@@ -126,7 +157,8 @@ class MatchAnyEvents(nn.Module):
             attn = torch.zeros(Bs, int(H_e * W_e/ self.config['dino']['patch_size']/ self.config['dino']['patch_size']), 1, self.config['est']['seq_len'], 4)
 
         
-        feat_c0 = self.linear(feat_c0.permute(0,2,3,1)).permute(0,3,1,2)
+        linear0 = self.linear_image if self.image_event else self.linear
+        feat_c0 = linear0(feat_c0.permute(0,2,3,1)).permute(0,3,1,2)
         feat_c1 = self.linear(feat_c1.permute(0,2,3,1)).permute(0,3,1,2)
 
         mul = self.config['resolution'][0] // self.config['resolution'][1]

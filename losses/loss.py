@@ -208,8 +208,9 @@ class Loss(nn.Module):
             m_ids = m_ids[...,None,None].expand(-1, patch_size, patch_size)
             i_ids = i_ids[...,None,None].expand(-1, patch_size, patch_size)
             # Note that j_ids_di & j_ids_dj in (i, j) format while delta in (x, y) format
-            j_ids_di = j_ids_di[...,None,None].expand(-1, patch_size, patch_size) + delta[None, ..., 1]
-            j_ids_dj = j_ids_dj[...,None,None].expand(-1, patch_size, patch_size) + delta[None, ..., 0]
+            # 3x3 centred on the pixel in the (W+2)x(W+2) window, as FineMatching
+            j_ids_di = j_ids_di[...,None,None].expand(-1, patch_size, patch_size) + delta[None, ..., 1] + 1
+            j_ids_dj = j_ids_dj[...,None,None].expand(-1, patch_size, patch_size) + delta[None, ..., 0] + 1
 
             sim_matrix_f = sim_matrix_f.reshape(-1, self.local_regressw*self.local_regressw, self.local_regressw+patch_size//2*2, self.local_regressw+patch_size//2*2) # [M, WW, W+2, W+2]
             sim_matrix_f = sim_matrix_f[m_ids, i_ids, j_ids_di, j_ids_dj]

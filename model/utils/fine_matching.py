@@ -79,8 +79,9 @@ class FineMatching(nn.Module):
         m_ids = m_ids[...,None,None].expand(-1, 3, 3)
         idx_l = idx_l[...,None,None].expand(-1, 3, 3) # [m, k, 3, 3]
 
-        idx_r_iids = idx_r_iids[...,None,None].expand(-1, 3, 3) + delta[None, ..., 1]
-        idx_r_jids = idx_r_jids[...,None,None].expand(-1, 3, 3) + delta[None, ..., 0]
+        # 3x3 centred on the pixel in the (W+2)x(W+2) window
+        idx_r_iids = idx_r_iids[...,None,None].expand(-1, 3, 3) + delta[None, ..., 1] + 1
+        idx_r_jids = idx_r_jids[...,None,None].expand(-1, 3, 3) + delta[None, ..., 0] + 1
 
         if idx_l.numel() == 0:
             data.update({

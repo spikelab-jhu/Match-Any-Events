@@ -28,6 +28,8 @@ class EventVis():
 
 
     def scatter_img(self, events, color):
+        if events is None:  # no events in the window
+            return
         x = events['x'].to(torch.int64)
         y = events['y'].to(torch.int64)
         # t = events['t']

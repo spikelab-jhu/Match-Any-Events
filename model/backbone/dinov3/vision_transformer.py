@@ -237,7 +237,8 @@ class DinoVisionTransformer(nn.Module):
             x = blk(x, rope_sincos)
 
             if i in layers_taken:
-                intermediate_output.append([self.norm(feat[:,1:].reshape(B, w0, h0, -1)).permute(0, 3, 1, 2).contiguous() for feat in x])
+                # patch tokens only: after the class token and the storage (register) tokens, if any
+                intermediate_output.append([self.norm(feat[:, 1 + self.n_storage_tokens:].reshape(B, w0, h0, -1)).permute(0, 3, 1, 2).contiguous() for feat in x])
         # intermediate_output = list(map(list, zip(*intermediate_output)))
         all_x = x
         output = []

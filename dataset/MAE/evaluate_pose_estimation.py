@@ -28,11 +28,11 @@ from util import visualization
 from util.eval_utils import fix_seed
 import json
 
-edm_config = {
+mae_config = {
     'bin': 8,
     'res': [476, 630]
 }
-def init_edm(device):
+def init_mae(device):
     sys.path.append('./third_party/eloftr/')
     from src.config.default import get_cfg_defaults
     from src.lightning.lightning_loftr import PL_LoFTR
@@ -50,7 +50,7 @@ def init_edm(device):
     return {'model':model}
     
 
-def infer_edm(pack, data, device):
+def infer_mae(pack, data, device):
     model = pack['model']
     # model.matcher = model.matcher.eval().half()
     model.eval()
@@ -65,9 +65,9 @@ def infer_edm(pack, data, device):
 
 
 def convert_events(event):
-    event_voxel = Adaptive_interval((edm_config['bin'], edm_config['res'][0], edm_config['res'][1]), normalize=False, aug=0)
+    event_voxel = Adaptive_interval((mae_config['bin'], mae_config['res'][0], mae_config['res'][1]), normalize=False, aug=0)
     data_event_pos = event_voxel.convert(get_event_polarity(event, polarity=1))
-    event_voxel_neg = Adaptive_interval((edm_config['bin'], edm_config['res'][0], edm_config['res'][1]), normalize=False, aug=0)
+    event_voxel_neg = Adaptive_interval((mae_config['bin'], mae_config['res'][0], mae_config['res'][1]), normalize=False, aug=0)
     data_event_neg = event_voxel_neg.convert(get_event_polarity(event, polarity=-1))
     event_data = stack_pos_neg(data_event_pos, data_event_neg)
     event_data = event_norm(event_data)
@@ -207,7 +207,7 @@ def process_tracked_keypoints(kpts, num_keypoints_per_step, poses, start_time, e
     return pred_list
 
 def calculate_pose_estimation_error(pred_list, deg_intervals, max_delta_t, ransac_threshold=3.0, events = None):
-    pack = init_edm(device)
+    pack = init_mae(device)
 
     bf = cv2.BFMatcher(cv2.NORM_L2, crossCheck=True)
     results = {"r_error": [], "inlier_ratio": [], "gt_rot": [], "dt": []}
@@ -280,7 +280,7 @@ def calculate_pose_estimation_error(pred_list, deg_intervals, max_delta_t, ransa
                 data = {'image':convert_events(event_src),
                         'event':convert_events(event_dst)
                 }
-                pts0, pts1 = infer_edm(pack,data,device)
+                pts0, pts1 = infer_mae(pack,data,device)
 
 
 

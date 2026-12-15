@@ -7,7 +7,7 @@ from einops import rearrange, repeat
 from kornia.utils import create_meshgrid
 from utils.plotting import make_matching_figures
 
-from .geometry import warp_kpts, homography_points
+from .geometry import warp_kpts, homography_points, cell_to_pixel, pixel_to_cell
 
 from kornia.geometry.subpix import dsnt
 from kornia.utils.grid import create_meshgrid
@@ -52,17 +52,17 @@ def spvs_coarse(data, config):
     device = data['image'].device
     N, _, H0, W0 = data['image'].shape
     _, _, H1, W1 = data['event'].shape
-    scale = config['LOFTR']['RESOLUTION'][0]
-    scale0 = scale * data['scale0'][:, None] if 'scale0' in data else scale
-    scale1 = scale * data['scale1'][:, None] if 'scale1' in data else scale
+    scale = config['MAE']['RESOLUTION'][0]
     h0, w0, h1, w1 = map(lambda x: x // scale, [H0, W0, H1, W1]) # Devided by scale 
 
     # 2. warp grids
-    # create kpts in meshgrid and resize them to image resolution
+    # create patch centres in meshgrid and resize them to image resolution
+    r0 = data['scale0'][:, None] if 'scale0' in data else 1.
+    r1 = data['scale1'][:, None] if 'scale1' in data else 1.
     grid_pt0_c = create_meshgrid(h0, w0, False, device).reshape(1, h0*w0, 2).repeat(N, 1, 1)    # [N, hw, 2]
-    grid_pt0_i = scale0 * grid_pt0_c
+    grid_pt0_i = cell_to_pixel(grid_pt0_c, scale) * r0
     grid_pt1_c = create_meshgrid(h1, w1, False, device).reshape(1, h1*w1, 2).repeat(N, 1, 1)
-    grid_pt1_i = scale1 * grid_pt1_c
+    grid_pt1_i = cell_to_pixel(grid_pt1_c, scale) * r1
 
     # mask padded region to (0, 0), so no need to manually mask conf_matrix_gt
     if 'mask1' in data:
@@ -83,8 +83,8 @@ def spvs_coarse(data, config):
     if 'H' in data:
         w_pt1_i = homography_points(data['H'], w_pt1_i)
     
-    w_pt0_c = w_pt0_i / scale1
-    w_pt1_c = w_pt1_i / scale0
+    w_pt0_c = pixel_to_cell(w_pt0_i / r1, scale)
+    w_pt1_c = pixel_to_cell(w_pt1_i / r0, scale)
 
     # 3. check if mutual nearest neighbor
     w_pt0_c_round = w_pt0_c[:, :, :].round().long()
@@ -155,20 +155,19 @@ def spvs_fine(data, config, logger = None):
             }
     """
     # 1. misc
-    pt1_i = data['spv_pt1_i']
-    W = config['LOFTR']['FINE_WINDOW_SIZE']
+    W = config['MAE']['FINE_WINDOW_SIZE']
     WW = W*W
-    scale = config['LOFTR']['RESOLUTION'][1]
+    scale = config['MAE']['RESOLUTION'][1]
     device = data['image'].device
     N, _, H0, W0 = data['image'].shape
     _, _, H1, W1 = data['event'].shape
     hf0, wf0, hf1, wf1 = data['hw0_f'][0], data['hw0_f'][1], data['hw1_f'][0], data['hw1_f'][1]  # h, w of fine feature
-    assert not config.LOFTR.ALIGN_CORNER, 'only support training with align_corner=False for now.'
+    assert not config.MAE.ALIGN_CORNER, 'only support training with align_corner=False for now.'
 
     # 2. get coarse prediction
     b_ids, i_ids, j_ids = data['b_ids'], data['i_ids'], data['j_ids']
-    scalei0 = scale * data['scale0'][b_ids] if 'scale0' in data else scale
-    scalei1 = scale * data['scale1'][b_ids] if 'scale1' in data else scale
+    r0 = data['scale0'][b_ids][:, None] if 'scale0' in data else 1.
+    r1 = data['scale1'][b_ids][:, None] if 'scale1' in data else 1.
 
     # 3. compute gt
     m = b_ids.shape[0]
@@ -176,17 +175,18 @@ def spvs_fine(data, config, logger = None):
         conf_matrix_f_gt = torch.zeros(m, WW, WW, device=device)
 
         data.update({'conf_matrix_f_gt': conf_matrix_f_gt})
-        if config.LOFTR.LOSS.FINE_OVERLAP_WEIGHT:
+        if config.MAE.LOSS.FINE_OVERLAP_WEIGHT:
             conf_matrix_f_error_gt = torch.zeros(1, device=device)
             data.update({'conf_matrix_f_error_gt': conf_matrix_f_error_gt})
         
         data.update({'expec_f': torch.zeros(1, 2, device=device)})
         data.update({'expec_f_gt': torch.zeros(1, 2, device=device)})
     else:
-        grid_pt0_f = create_meshgrid(hf0, wf0, False, device) - W // 2 + 0.5 # [1, hf0, wf0, 2] # use fine coordinates
+        # fine-pixel indices; the fine stage predicts at their true image positions (patch centre + offset)
+        grid_pt0_f = create_meshgrid(hf0, wf0, False, device) # [1, hf0, wf0, 2] # use fine coordinates
         grid_pt0_f = rearrange(grid_pt0_f, 'n h w c -> n c h w')
         # 1. unfold(crop) all local windows
-        if config.LOFTR.ALIGN_CORNER is False: # even windows
+        if config.MAE.ALIGN_CORNER is False: # even windows
             # assert W==8
             grid_pt0_f_unfold = F.unfold(grid_pt0_f, kernel_size=(W, W), stride=W, padding=0)
         grid_pt0_f_unfold = rearrange(grid_pt0_f_unfold, 'n (c ww) l -> n l ww c', ww=W**2) # [1, hc0*wc0, W*W, 2]
@@ -194,7 +194,7 @@ def spvs_fine(data, config, logger = None):
 
         # 2. select only the predicted matches
         grid_pt0_f_unfold = grid_pt0_f_unfold[data['b_ids'], data['i_ids']]  # [m, ww, 2]
-        grid_pt0_f_unfold = scalei0 * grid_pt0_f_unfold  # [m, ww, 2]
+        grid_pt0_f_unfold = cell_to_pixel(grid_pt0_f_unfold, scale) * r0  # [m, ww, 2]
         
         # 3. warp grids and get covisible & depth_consistent mask
         correct_0to1_f = torch.zeros(m, WW, device=device, dtype=torch.bool)
@@ -218,12 +218,12 @@ def spvs_fine(data, config, logger = None):
             correct_0to1_f[mask] = correct_0to1_f_mask.reshape(match, WW)
             w_pt0_i[mask] = w_pt0_i_mask.reshape(match, WW, 2)
         
-        # 4. calculate the gt index of pixel-level refinement
-        delta_w_pt0_i = w_pt0_i - pt1_i[b_ids, j_ids][:,None,:] # [m, WW, 2]
+        # 4. calculate the gt index of pixel-level refinement, relative to the top-left fine pixel of image1's window
+        window1_origin = W * torch.stack([j_ids % data['hw1_c'][1], j_ids // data['hw1_c'][1]], dim=-1)  # [m, 2]
+        delta_w_pt0_f = pixel_to_cell(w_pt0_i / r1, scale) - window1_origin[:, None, :]  # [m, WW, 2]
         del b_ids, i_ids, j_ids
-        delta_w_pt0_f = delta_w_pt0_i / scalei1 + W // 2 - 0.5
         delta_w_pt0_f_round = delta_w_pt0_f[:, :, :].round()
-        if config.LOFTR.LOSS.FINE_OVERLAP_WEIGHT:
+        if config.MAE.LOSS.FINE_OVERLAP_WEIGHT:
             # calculate the overlap area between warped patch and grid patch as the loss weight.
             w_pt0_f_error = (1.0 - 2*torch.abs(delta_w_pt0_f - delta_w_pt0_f_round)).prod(-1) # [0, 1]     
         delta_w_pt0_f_round = delta_w_pt0_f_round.long()
@@ -262,7 +262,7 @@ def spvs_fine(data, config, logger = None):
         conf_matrix_f_gt = torch.zeros(m, WW, WW, device=device, dtype=torch.bool)
         conf_matrix_f_gt[m_ids, i_ids, j_ids] = 1
         data.update({'conf_matrix_f_gt': conf_matrix_f_gt})
-        if config.LOFTR.LOSS.FINE_OVERLAP_WEIGHT:
+        if config.MAE.LOSS.FINE_OVERLAP_WEIGHT:
             # calculate the overlap area between warped pixel and grid pixel as the loss weight.
             w_pt0_f_error = w_pt0_f_error[m_ids, i_ids]
             data.update({'conf_matrix_f_error_gt': w_pt0_f_error})

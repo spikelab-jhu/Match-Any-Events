@@ -10,8 +10,8 @@ import matplotlib.pyplot as plt
 from adaptive_interval import Adaptive_interval
 
 dataset_config = {
-    'root_dir' : '/media/rex/rex_4t/data/m3ed',
-    'save_dir': '/media/rex/rex_4t/data/hetero_m3ed',
+    'root_dir' : '$PATH TO YOUR DATA$/m3ed',
+    'save_dir': '$PATH TO YOUR DATA$/hetero_m3ed',
     'test_seq' : 'car_urban_day_penno_small_loop',
     'shape': [720, 1280],
     'target_res': [360, 640],

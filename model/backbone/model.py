@@ -1,5 +1,3 @@
-
-
 import torch
 from torch import device
 import torch.nn as nn
@@ -23,6 +21,36 @@ def make_2tuple(x):
 
     assert isinstance(x, int)
     return (x, x)
+
+
+IMAGENET_MEAN, IMAGENET_STD = (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)  # DINOv3's input normalization
+
+
+def pi_resize_kernel(kernel, size):
+    """
+    Resize patch-embedding kernels [..., p, p] to [..., size, size] by FlexiViT's pseudo-inverse resize
+    (Beyer et al., CVPR 2023).
+    """
+    p = kernel.shape[-2:]
+    if tuple(p) == (size, size):
+        return kernel
+    basis = torch.eye(p[0] * p[1]).reshape(-1, 1, *p)
+    R = F.interpolate(basis, size=(size, size), mode='bilinear', antialias=True, align_corners=False)
+    R = R.reshape(p[0] * p[1], size * size).T.double()  # [new, old]: a patch resized, as a matrix
+    k = kernel.reshape(-1, p[0] * p[1]).double() @ torch.linalg.pinv(R)  # k_new = pinv(R^T) k_old, row-wise
+    return k.reshape(*kernel.shape[:-2], size, size).to(kernel.dtype)
+
+
+def grey_patch_embed(weight, bias, patch_size):
+    """
+    Convert DINOv3's RGB patch embedding (weight [D, 3, p, p], bias [D]) to one grey channel in [0, 1] at patch_size:
+    the RGB channels are summed with the ImageNet normalization folded in, then the kernel is resized.
+    """
+    mean = torch.tensor(IMAGENET_MEAN, dtype=weight.dtype).view(1, 3, 1, 1)
+    std = torch.tensor(IMAGENET_STD, dtype=weight.dtype).view(1, 3, 1, 1)
+    w = (weight / std).sum(1, keepdim=True)
+    b = bias - (weight * mean / std).sum((1, 2, 3))
+    return pi_resize_kernel(w, patch_size), b
 
 class MyPatchEmbed(nn.Module):
     """
@@ -118,8 +146,26 @@ def init_vit_weights_stable(model: nn.Module, n_layers: int = 12):
 
     print(f"Weights initialized with depth-scaling factor: {scale_factor:.4f}")
 
+def load_dinov3(path):
+    """Load DINOv3's released weights, with the qkv bias mask applied to the bias."""
+    w = dict(torch.load(path, map_location='cpu'))
+    for k in [k for k in w if k.endswith('qkv.bias_mask')]:
+        mask = w.pop(k)
+        assert torch.isfinite(mask).all(), k
+        w[k.replace('bias_mask', 'bias')] = w[k.replace('bias_mask', 'bias')] * mask
+    return w
+
+
 class DinoDPT(nn.Module):
-    def __init__(self, amp = False, init_weight = True, amp_dtype = torch.float16, config = None):
+    def __init__(self, amp = False, init_weight = True, amp_dtype = torch.float16, config = None, pe = None, dpt = True,
+                 n_storage_tokens = 4):
+        """
+        Args:
+            init_weight: initialize the ViT from DINOv3's weights, except the patch embedding
+            pe (dict): MAE.PE, coordinate augmentation of the ViT's RoPE
+            dpt: build the DPT head (False for the image ViT of image-event matching)
+            n_storage_tokens: register tokens of the ViT, 4 as DINOv3
+        """
         super().__init__()
 
         image_size = config['img_size']
@@ -135,7 +181,14 @@ class DinoDPT(nn.Module):
                 layerscale_init = 1.0,
                 ffn_layer = "mlp",
                 block_chunks = 0,
+                n_storage_tokens = n_storage_tokens,
             )
+        if pe is not None:
+            # RoPE as DINOv3's released ViTs: float32, coordinates augmented in training
+            vit_kwargs.update(pos_embed_rope_dtype = 'fp32',
+                              pos_embed_rope_shift_coords = pe['shift_coords'],
+                              pos_embed_rope_jitter_coords = pe['jitter_coords'],
+                              pos_embed_rope_rescale_coords = pe['rescale_coords'])
         if self.model_type == 's':
             vits14 = vit_small(**vit_kwargs)#.eval()
             dpt_channels = [128, 256, 512, 512]
@@ -157,16 +210,12 @@ class DinoDPT(nn.Module):
                 ckpt_path = "./pretrained/dinov3_vitb16_pretrain_lvd1689m-73cec8be.pth"
             elif self.model_type == 's':
                 ckpt_path = "./pretrained/dinov3_vits16_pretrain_lvd1689m-08c60483.pth"  # your .pth file
-            dino_v3_weight = torch.load(ckpt_path, map_location="cpu")
-
-            filtered_weights = OrderedDict()
-            for k, v in dino_v3_weight.items():
-                if k.startswith("patch_embed."):
-                    print(f"Skipping {k} (shape {v.shape})")
-                    continue
-                filtered_weights[k] = v
-       
-            vits14.load_state_dict(filtered_weights, strict=False)
+            w = {k: v for k, v in load_dinov3(ckpt_path).items() if not k.startswith('patch_embed.')}
+            if n_storage_tokens == 0:
+                del w['storage_tokens']
+            missing, unexpected = vits14.load_state_dict(w, strict=False)
+            assert not unexpected and all(k.startswith('patch_embed.') for k in missing), \
+                f'{ckpt_path} does not fit this ViT: missing {missing}, unexpected {unexpected}'
 
         for param in vits14.parameters():
             param.requires_grad = True
@@ -181,11 +230,18 @@ class DinoDPT(nn.Module):
         self.vits14 = vits14 # ugly hack to not show parameters to DDP
 
 
-        self.dpt_head = DPTHead(in_channels = self.embed_dim, features = 256, out_channels=dpt_channels)
-        if self.amp:
+        self.dpt_head = DPTHead(in_channels = self.embed_dim, features = 256, out_channels=dpt_channels) if dpt else None
+        if self.amp and dpt:
             self.dpt_head = self.dpt_head.to(self.amp_dtype)
-        
-    
+
+    def load_dinov3_grey_weights(self, path):
+        """Initialize the grey-frame ViT from DINOv3's weights, the patch embedding converted to grey (grey_patch_embed)."""
+        w = load_dinov3(path)
+        w['patch_embed.proj.weight'], w['patch_embed.proj.bias'] = grey_patch_embed(
+            w['patch_embed.proj.weight'], w['patch_embed.proj.bias'], self.patch_size)
+        missing, unexpected = self.vits14.load_state_dict(w, strict=False)
+        assert not missing and not unexpected, f'{path} does not fit this ViT: missing {missing}, unexpected {unexpected}'
+
     def patch_embedding(self, x):
         if self.vits14.device != x.device:
             self.vits14 = self.vits14.to(x.device)

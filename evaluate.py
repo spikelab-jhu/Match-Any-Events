@@ -1,5 +1,6 @@
 # Evalutation code for MatchAnyEvent, error_auc, estimate_pose, relative_pose_error are modified from eloftr: https://github.com/zju3dv/EfficientLoFTR
 import argparse
+import json
 import torch
 import numpy as np
 import os
@@ -11,7 +12,7 @@ import glob
 import math
 import matplotlib.pyplot as plt
 import matplotlib.colors as mcolors
-from dataset.EDM.edm_dataset import EDMDataset, M3EDDataset, EDSDataset, EMegaDataset, CustomDataset
+from dataset.MAE.mae_dataset import ECMDataset, M3EDDataset, EDSDataset, EMegaDataset, CustomDataset, EDS_INDICES
 
 from kornia.geometry.epipolar import numeric
 from kornia.geometry.conversions import convert_points_to_homogeneous
@@ -21,7 +22,7 @@ from PIL import Image
 from torch.utils.data import Subset
 from tqdm import tqdm
 
-EDM_CONFIG = {
+MAE_CONFIG = {
     'resolution': [720, 1280],
     'val_res': [350, 630],
     'interval_ms': 128,
@@ -32,7 +33,7 @@ EDM_CONFIG = {
 }
 
 def _make_evaluation_figure(img0, img1, kpts0, kpts1, epi_errs, r_error, t_error, alpha='dynamic'):
-    conf_thr = EDM_CONFIG['epipolar_threshold']
+    conf_thr = MAE_CONFIG['epipolar_threshold']
     
     correct_mask = epi_errs < conf_thr
     precision = np.mean(correct_mask) if len(correct_mask) > 0 else 0
@@ -59,7 +60,7 @@ def _make_evaluation_figure(img0, img1, kpts0, kpts1, epi_errs, r_error, t_error
     return figure
 
 def _make_evaluation_figure_green(img0, img1, kpts0, kpts1, epi_errs, r_error, t_error, alpha='dynamic', index = None):
-    conf_thr = EDM_CONFIG['epipolar_threshold']
+    conf_thr = MAE_CONFIG['epipolar_threshold']
     alpha = 1.0
 
     color = np.stack([np.zeros(len(kpts0)), np.ones(len(kpts0)), np.zeros(len(kpts0)), np.ones(len(kpts0))*alpha], -1)
@@ -252,11 +253,15 @@ def parse_args():
     parser.add_argument(
         '--exp', type=str, default='exp')
     parser.add_argument(
-        '--edm_dir', type=str, default='')
+        '--ecm_dir', type=str, default='')
     parser.add_argument(
         '--m3ed_dir', type=str, default='')
     parser.add_argument(
         '--eds_dir', type=str, default='')
+    parser.add_argument(
+        '--eds_pairs', choices=['protocol', 'teaser'], default='protocol',
+        help="protocol: the pose benchmark pairs of dataset/MAE/eds_indices.json (8 sequences, 10261 pairs); "
+             "teaser: 100 hard-coded pairs of 11_all_characters")
     parser.add_argument(
         '--mega_dir', type=str, default='')
     parser.add_argument(
@@ -268,15 +273,17 @@ def parse_args():
     parser.add_argument(
         '--repre', type=str, default='')
     parser.add_argument(
-        '--ckpt_path', type=str, default=None)
+        '--ckpt_path', type=str, default='./pretrained/event_matching_v2_1.pth',
+        help='weights of --model mae: event-event, or image-event with --test_hetero True')
     parser.add_argument(
-        '--num_workers', type=int, default=16)
+        '--num_workers', type=int, default=4,
+        help='DataLoader workers of the test loader')
     parser.add_argument(
         '--ransac_thr', type=float, default=0.5)
     parser.add_argument(
         '--min_overlap', type=float, default=0.1)
     parser.add_argument(
-        '--model', type=str, default='ours')
+        '--model', type=str, default='mae')
     parser.add_argument(
         '--test_set', type=str, default='ecm')
     parser.add_argument(
@@ -358,25 +365,30 @@ def infer_superevent(pack, data, device):
     return pts0, pts1
 
 
-def init_edm(device):
+def init_mae(device, ckpt='./pretrained/event_matching_v2_1.pth'):
     from config.default import get_cfg_defaults
     from lightning.lightning_model import PL_MatchAnyEvents
     from utils.profiler import build_profiler
     config = get_cfg_defaults()
 
     config.MAE.TRAIN_DATA = 'image'
+    # image-event model if the weights have an image backbone
+    sd = torch.load(ckpt, map_location='cpu')
+    sd = sd.get('state_dict', sd)
+    config.MAE.IMAGE_EVENT = any(k.removeprefix('matcher.').startswith('image_backbone.') for k in sd)
+    del sd
     profiler = build_profiler(None)
-    model = PL_MatchAnyEvents(config, pretrained_ckpt='./pretrained/event_matching_v1.pth', profiler=profiler).to(device=device) # event dino larger set
+    model = PL_MatchAnyEvents(config, pretrained_ckpt=ckpt, profiler=profiler).to(device=device)
 
     return {'model':model}
     
 
-def infer_edm(pack, data, device):
+def infer_mae(pack, data, device):
     model = pack['model']
     # model.matcher = model.matcher.eval().half()
     model.eval()
     # data.update({'image':data['data0'].to(device),  'event':data['data1'].to(device)})
-    with torch.autocast(enabled=True, dtype=torch.float16, device_type='cuda'):
+    with torch.autocast(enabled=True, dtype=torch.bfloat16, device_type='cuda'):
         model.matcher(data)
     b_mask = data['m_bids'] == 0
     pts0 = data['mkpts0_f'][b_mask].cpu().numpy()
@@ -463,8 +475,8 @@ def infer_vggt(pack, data, device):
         extrinsic, intrinsic = pose_encoding_to_extri_intri(pose_enc, images.shape[-2:])
 
         # Predict Tracks
-        w = EDM_CONFIG['val_res'][1]
-        h = EDM_CONFIG['val_res'][0]
+        w = MAE_CONFIG['val_res'][1]
+        h = MAE_CONFIG['val_res'][0]
         # choose your own points to track, with shape (N, 2) for one scene
         y = torch.arange(0, h, 14)
         x = torch.arange(0, w, 14)
@@ -504,35 +516,40 @@ def infer_vggt(pack, data, device):
            
 def main():
     args = parse_args()
-    assert args.model in ['edm','matchanything','vggt','superevent']
+    assert args.model in ['mae','matchanything','vggt','superevent']
+    np.random.seed(0)  # the 5 RANSAC runs of each pair shuffle the matches: same pose errors in every run
     test_seq_ecm = ['Franklin_corner', 'Franklin_main']
-    EDM_CONFIG['min_overlap_score'] = args.min_overlap
+    MAE_CONFIG['min_overlap_score'] = args.min_overlap
     use_cuda = torch.cuda.is_available()
     device = torch.device("cuda" if use_cuda else "cpu")
 
     test_dataset = []
     if args.test_set == 'ecm':
-        root_dirs = [os.path.join(args.edm_dir, name) for name in test_seq_ecm]
+        root_dirs = [os.path.join(args.ecm_dir, name) for name in test_seq_ecm]
     
         for dir in root_dirs:
-            test_dataset.append(EDMDataset(dir, not args.test_hetero, args.repre, config=EDM_CONFIG))
+            test_dataset.append(ECMDataset(dir, not args.test_hetero, args.repre, config=MAE_CONFIG))
 
     elif args.test_set == 'm3ed':
         for test_seq in ['falcon_outdoor_day_fast_flight_1','spot_outdoor_day_srt_under_bridge_1','car_urban_day_penno_small_loop', 'car_urban_night_penno_small_loop_darker']:
-            test_dataset.append(M3EDDataset(os.path.join(args.m3ed_dir, test_seq), not args.test_hetero, args.repre, config=EDM_CONFIG))
+            test_dataset.append(M3EDDataset(os.path.join(args.m3ed_dir, test_seq), not args.test_hetero, args.repre, config=MAE_CONFIG))
         
     elif args.test_set == 'eds':
         # seqs =[f for f in os.listdir(args.eds_dir) if os.path.isdir(os.path.join(args.eds_dir, f))]
-        seqs = ['11_all_characters']
+        if args.eds_pairs == 'protocol':
+            with open(EDS_INDICES) as f:
+                seqs = [item['name'] for item in json.load(f)]
+        else:
+            seqs = ['11_all_characters']
         for seq in seqs:
-            test_dataset.append(EDSDataset(os.path.join(args.eds_dir, seq), not args.test_hetero, args.repre, config=EDM_CONFIG))
+            test_dataset.append(EDSDataset(os.path.join(args.eds_dir, seq), not args.test_hetero, args.repre,
+                                           config=MAE_CONFIG, pairs=args.eds_pairs))
 
     elif args.test_set == 'emega':
-        mega_root = os.path.join( args.mega_dir,'event_megadepth/e_mega')
-        # npz_root = os.path.join( args.mega_dir,'train-data/megadepth_indices/scene_info_val_1500')
-        npz_root = os.path.join( args.mega_dir,'train-data/megadepth_indices/scene_info_0.1_0.7')
-        test_list = os.path.join(args.mega_dir, "train-data/megadepth_indices/trainvaltest_list/train_list.txt")
-        # test_list = os.path.join(args.mega_dir, "train-data/megadepth_indices/trainvaltest_list/val_list.txt")
+        mega_root = os.path.join( args.mega_dir,'e_mega')  # same --mega_dir as training
+        # MegaDepth-1500 pairs, as LoFTR
+        npz_root = os.path.join( args.mega_dir,'train-data/megadepth_indices/scene_info_val_1500')
+        test_list = os.path.join(args.mega_dir, "train-data/megadepth_indices/trainvaltest_list/val_list.txt")
 
         with open(test_list, "r") as f:
             test_npz_names = [f"{name.split()[0]}.npz" for name in f.readlines()]
@@ -543,28 +560,32 @@ def main():
                             mega_root,
                             npz_path,
                             mode='test',
-                            train_data='events',
+                            train_data='default' if args.test_hetero else 'events',  # 'default': view 0 is the grey frame
                             min_overlap_score=0,
+                            max_overlap_score=float('inf'),
                             normalize_event=True,
                             ignore_list=[],
                             coarse_scale=0.125,
-                            train_res=EDM_CONFIG['val_res']
+                            train_res=MAE_CONFIG['val_res']
                         )
                     )
     else:
-        test_dataset.append(CustomDataset(os.path.join(args.custom_dir), not args.test_hetero, args.repre, roi_start=None, config=EDM_CONFIG, ref_index=args.ref))
+        test_dataset.append(CustomDataset(os.path.join(args.custom_dir), not args.test_hetero, args.repre, roi_start=None, config=MAE_CONFIG, ref_index=args.ref))
     
     test_dataset = ConcatDataset(test_dataset)
 
     subset = Subset(test_dataset, range(args.eval_num, len(test_dataset)))
-    test_loader = DataLoader(subset, batch_size=1, shuffle=False)
+    test_loader = DataLoader(subset, batch_size=1, shuffle=False, num_workers=args.num_workers)
 
     # Initialize Model
     if args.model == 'superevent':
         pack = init_superevent(device)
 
-    elif args.model == 'edm':
-        pack = init_edm(device)
+    elif args.model == 'mae':
+        pack = init_mae(device, args.ckpt_path)
+        if pack['model'].matcher.image_event != bool(args.test_hetero):
+            raise ValueError('image-event weights: add --test_hetero True' if pack['model'].matcher.image_event
+                             else 'event-event weights: drop --test_hetero')
     
     elif args.model == 'matchanything':
         pack = init_matchanything(device)
@@ -649,8 +670,8 @@ def main():
             start_time = time.perf_counter()
             if args.model == 'superevent':
                 pts0, pts1 = infer_superevent(pack, data, device)
-            elif args.model == 'edm':
-                pts0, pts1 = infer_edm(pack, data, device)
+            elif args.model == 'mae':
+                pts0, pts1 = infer_mae(pack, data, device)
             elif args.model == 'matchanything':
                 pts0, pts1 = infer_matchanything(pack, data, device)
             elif args.model == 'vggt':
@@ -729,7 +750,7 @@ def main():
                 res['R_errs'].append(R_list)
                 res['t_errs'].append(T_list)
                 res['inliers'].append(inliers_list[0])
-                print(iter,'/',eval_len, 'R error',R_list)
+                print(iter,'/',eval_len, 'R error',R_list, 'T_error', T_list)
             
             if args.eval:
                 vis0 = data['vis0']
@@ -770,7 +791,7 @@ def main():
 
         print(np.where(all_error > 10))
         aucs = error_auc(pose_errors)
-        precs = epidist_prec(np.array(res['epi_errs'], dtype=object), [EDM_CONFIG['epipolar_threshold']], True)
+        precs = epidist_prec(np.array(res['epi_errs'], dtype=object), [MAE_CONFIG['epipolar_threshold']], True)
         print(precs)
         for thr in [5, 10, 20]:
             # log on all ranks for ModelCheckpoint callback to work properly

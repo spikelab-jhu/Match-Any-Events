@@ -120,7 +120,7 @@ def visualize_tb(writer:tensorboardX.SummaryWriter, data:dict, step:int, train =
     event = data['event'].cpu()
     event_plot = plot_event(event)
     image = data['image'].cpu().numpy()
-    if image.shape[1]>=1:
+    if image.shape[1] > 1:  # an event voxel; a grey frame (image-event matching) is shown as it is
         image = plot_event(data['image'].cpu())
     depth_i = data['depth0'].cpu().numpy()
     depth_e = data['depth1'].cpu().numpy()
@@ -189,7 +189,7 @@ def visualize_tb_lightning(writer:TensorBoardLogger, data:dict, step:int, train 
     event = data['event'].cpu()
     event_plot = plot_event(event)
     image = data['image'].cpu().numpy()
-    if image.shape[1]>=1:
+    if image.shape[1] > 1:  # an event voxel; a grey frame (image-event matching) is shown as it is
         image = plot_event(data['image'].cpu())
     depth_i = data['depth0'].cpu().numpy()
     depth_e = data['depth1'].cpu().numpy()
@@ -264,10 +264,11 @@ def coarse_ids2points(b_ids ,i_ids, j_ids, shape = [], scale = 8):
     h_j = j_ids // w1
     w_j = j_ids % w1
 
-    h0_i = (h_i * scale)
-    w0_i = (w_i * scale) 
-    h0_j = (h_j * scale) 
-    w0_j = (w_j * scale) 
+    # patch centres, as in coarse matching
+    h0_i = (h_i * scale + scale // 2)
+    w0_i = (w_i * scale + scale // 2) 
+    h0_j = (h_j * scale + scale // 2) 
+    w0_j = (w_j * scale + scale // 2) 
 
     return torch.stack([b_ids, w0_i, h0_i, w0_j, h0_j], dim = 1)
 
@@ -277,8 +278,8 @@ def fine_ids2points(w_pt0_i ,grid_pt1_i, b_ids ,i_ids, j_ids, shape = [], scale 
     
     h_i = i_ids // w1
     w_i = i_ids % w1
-    h0_i = (h_i * scale)
-    w0_i = (w_i * scale) 
+    h0_i = (h_i * scale + scale // 2)
+    w0_i = (w_i * scale + scale // 2) 
     w_pt0_i_valid = w_pt0_i[b_ids, i_ids].round().long()
     all_point = torch.cat([b_ids.unsqueeze(1), w0_i.unsqueeze(1), h0_i.unsqueeze(1), w_pt0_i_valid], dim = 1)
     return all_point

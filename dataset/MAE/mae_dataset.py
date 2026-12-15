@@ -72,7 +72,7 @@ def read_calib(calib_file):
                 'i_T_e':np.linalg.inv(T_cn_cnm1)
                 }
 
-class EDMDataset(Dataset):
+class ECMDataset(Dataset):
     def __init__(self,root_dir, homo = True, repre = '',
                  config = None):
         self.root_dir = root_dir
@@ -527,9 +527,13 @@ class M3EDDataset(Dataset):
         }
 
 
+# EDS pose benchmark pairs (row indices of stamped_groundtruth.txt): from each start pose, one pair per 1 deg of
+# rotation up to 45 deg, within 2 s
+EDS_INDICES = opj(os.path.dirname(os.path.abspath(__file__)), 'eds_indices.json')
+
 class EDSDataset(Dataset):
     def __init__(self,root_dir, homo = True, repre = '',
-                 config = None):
+                 config = None, pairs = 'protocol'):
         self.root_dir = root_dir
         self.homo = homo
         self.src_res = [480,640]
@@ -538,9 +542,14 @@ class EDSDataset(Dataset):
         self.interval = config['interval_ms'] * 1e3
         self.num_bin = config['num_bin']
         self.file_name = root_dir.split('/')[-1]
-        # self.pair_info = self.parse_eds(opj(os.path.dirname(self.root_dir), 'eds_indices.json'), self.file_name)
-        # self.pair_info = [[(506-4) *3,(506+i)*3] for i in range(100)]
-        self.pair_info = [[(173-4-i+1800) *3,(255+1800-16-4-i)*3] for i in range(100)]
+        # 'protocol': the pairs of EDS_INDICES; 'teaser': 100 hard-coded pairs of 11_all_characters (34-70 deg)
+        assert pairs in ('protocol', 'teaser'), pairs
+        if pairs == 'protocol':
+            self.pair_info = self.parse_eds(EDS_INDICES, self.file_name)
+            assert self.pair_info, f'{self.file_name} not in {EDS_INDICES}'
+        else:
+            # self.pair_info = [[(506-4) *3,(506+i)*3] for i in range(100)]
+            self.pair_info = [[(173-4-i+1800) *3,(255+1800-16-4-i)*3] for i in range(100)]
         # self.pair_info = [[506 *3,(970+7)*3]]
         # self.pair_info = [[506 *3,(970+i)*3] for i in range(100)]
         self.pose = np.genfromtxt(opj(self.root_dir, 'stamped_groundtruth.txt'))
@@ -960,6 +969,8 @@ class EMegaDataset(Dataset):
             #
             'pair_names': (self.scene_info['image_paths'][idx0], self.scene_info['image_paths'][idx1]),
         }
+        if self.train_data == 'default':  # image-event matching: view 0 is the grey frame
+            data['image'], _ = self.undistort_resize(image[None], K0, np.zeros(5))
         # if self.train_data == 'events':
         #     data['image'] = event_paired
         # if self.train_data == 'image':
@@ -1174,9 +1185,9 @@ class CustomDataset(Dataset):
         }
     
 if __name__=="__main__":
-    edm = EDMDataset(root_dir='/media/rex/rex_4t/data/EDM/Franklin_corner', homo=True, repre='mcts')
+    ecm = ECMDataset(root_dir='$PATH TO YOUR DATA$/Franklin_corner', homo=True, repre='mcts')
     for i in range(20):
-        data_dict = edm[i]
+        data_dict = ecm[i]
         filtered = {k: v for k, v in data_dict.items() if k.startswith('data')}
         fig, axs = plt.subplots(1, len(filtered), figsize=(10, 4))
         if len(filtered) == 1:

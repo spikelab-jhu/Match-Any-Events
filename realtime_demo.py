@@ -129,10 +129,12 @@ def to_tensor(e, num_bin=8, src_res = (480,640), device='cuda'):
     # print(event_data.device)
     return event_data
 
-def init_edm(device):
+MAE_WEIGHTS = './pretrained/event_matching_v2_1.pth'  # event-event weights
+
+def init_mae(device):
     config = get_cfg_defaults()
     profiler = build_profiler(None)
-    model = PL_MatchAnyEvents(config, pretrained_ckpt='./pretrained/event_matching_v1.pth', profiler=profiler).to(device=device) 
+    model = PL_MatchAnyEvents(config, pretrained_ckpt=MAE_WEIGHTS, profiler=profiler).to(device=device)
 
     return model
 
@@ -228,7 +230,7 @@ class InferenceProcess(mp.Process):
     def run(self):
         print("Initializing Model inside Inference Process...")
         torch.backends.cudnn.benchmark = True
-        model = init_edm(self.target_device)
+        model = init_mae(self.target_device)
         model.eval()
 
         # Create a background stream for the heavy to_tensor op
@@ -263,7 +265,8 @@ class InferenceProcess(mp.Process):
             t1 = time.perf_counter()
             start_event.record()
 
-            with torch.inference_mode(), torch.autocast(enabled=True, dtype=torch.float16, device_type='cuda'):
+            # bf16 as training: features can overflow fp16
+            with torch.inference_mode(), torch.autocast(enabled=True, dtype=torch.bfloat16, device_type='cuda'):
                 model.matcher(data)
             end_event.record()
 

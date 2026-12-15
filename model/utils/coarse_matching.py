@@ -6,6 +6,8 @@ from einops.einops import rearrange, repeat
 from loguru import logger
 import numpy as np
 
+from .geometry import cell_to_pixel
+
 INF = 1e9
 
 def mask_border(m, b: int, v):
@@ -111,8 +113,9 @@ class CoarseMatching(nn.Module):
                     )
         else:
             with torch.autocast(enabled=False, device_type='cuda'):
-                sim_matrix = torch.einsum("nlc,nsc->nls", feat_c0,
-                                        feat_c1) / self.temperature
+                # in float32: bfloat16 is too coarse for logits of tens
+                sim_matrix = torch.einsum("nlc,nsc->nls", feat_c0.float(),
+                                        feat_c1.float()) / self.temperature
                 del feat_c0, feat_c1
                 if mask_c0 is not None:
                     sim_matrix = sim_matrix.float().masked_fill(
@@ -223,14 +226,15 @@ class CoarseMatching(nn.Module):
         # 4. Update with matches in original image resolution
         scale = data['hw0_i'][0] / data['hw0_c'][0]
 
-        scale0 = scale * data['scale0'][b_ids] if 'scale0' in data else scale
-        scale1 = scale * data['scale1'][b_ids] if 'scale1' in data else scale
-        mkpts0_c = torch.stack(
+        scale0 = data['scale0'][b_ids] if 'scale0' in data else 1.
+        scale1 = data['scale1'][b_ids] if 'scale1' in data else 1.
+        # patch centres
+        mkpts0_c = cell_to_pixel(torch.stack(
             [i_ids % data['hw0_c'][1], i_ids // data['hw0_c'][1]],
-            dim=1) * scale0
-        mkpts1_c = torch.stack(
+            dim=1), scale) * scale0
+        mkpts1_c = cell_to_pixel(torch.stack(
             [j_ids % data['hw1_c'][1], j_ids // data['hw1_c'][1]],
-            dim=1) * scale1
+            dim=1), scale) * scale1
 
         m_bids = b_ids[mconf != 0]        
         # These matches is the current prediction (for visualization)

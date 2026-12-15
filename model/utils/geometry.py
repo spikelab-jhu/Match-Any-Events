@@ -1,6 +1,17 @@
 import torch
 
 
+def cell_to_pixel(c, stride):
+    """Centre of grid cell c (cells of `stride` pixels), with pixel centres at integer coordinates.
+    Cell c covers pixels [c*stride, c*stride + stride - 1], so its centre is (c + 0.5) * stride - 0.5."""
+    return (c + 0.5) * stride - 0.5
+
+
+def pixel_to_cell(p, stride):
+    """Inverse of cell_to_pixel: continuous cell coordinate whose integers are cell centres."""
+    return (p + 0.5) / stride - 0.5
+
+
 @torch.no_grad()
 def warp_kpts(kpts0, depth0, depth1, T_0to1, K0, K1):
     """ Warp kpts0 from I0 to I1 with depth, K and Rt

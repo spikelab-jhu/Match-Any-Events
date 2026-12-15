@@ -5,7 +5,7 @@ import torch.nn.functional as F
 from .linear_attention import GeneralMaskedAttention
 from einops.einops import rearrange
 from collections import OrderedDict
-from ..utils.position_encoding import RoPEPositionEncodingSine, RoPE1d
+from ..utils.position_encoding import RoPE2D, RoPE1d
 import numpy as np
 from loguru import logger    
 
@@ -18,10 +18,14 @@ class RoPE_EncoderLayer(nn.Module):
                  agg_size1=4,
                  no_flash=False,
                  rope=False,
-                 npe=None,
                  fp32=False,
-                 event_token_prune = False
+                 event_token_prune = False,
+                 pe=None
                  ):
+        """
+        Args:
+            pe (dict): MAE.PE and the training grid 'train_grid' (H, W) in patches, for RoPE2D
+        """
         super(RoPE_EncoderLayer, self).__init__()
 
         self.dim = d_model // nhead
@@ -34,7 +38,13 @@ class RoPE_EncoderLayer(nn.Module):
         self.aggregate = nn.Conv2d(d_model, d_model, kernel_size=agg_size0, padding=0, stride=agg_size0, bias=False, groups=d_model) if self.agg_size0 != 1 else nn.Identity()
         self.max_pool = torch.nn.MaxPool2d(kernel_size=self.agg_size1, stride=self.agg_size1) if self.agg_size1 != 1 else nn.Identity()
         if self.rope:
-            self.rope_pos_enc = RoPEPositionEncodingSine(d_model, max_shape=(d_model, d_model), npe=npe, ropefp16 = not fp32)
+            min_period, max_period = pe['min_period'], pe['max_period']
+            if pe['base'] is None and min_period is None and max_period is None:
+                # derived from the training grid this layer attends over
+                grid = [n // max(agg_size0, agg_size1) for n in pe['train_grid']]
+                min_period, max_period = RoPE2D.auto_periods(grid, pe['normalize_coords'], pe['rescale_coords'])
+            self.rope_pos_enc = RoPE2D(d_model, nhead, pe['base'], min_period, max_period, pe['normalize_coords'],
+                                       pe['shift_coords'], pe['jitter_coords'], pe['rescale_coords'])
         
         # multi-head attention
         self.q_proj = nn.Linear(d_model, d_model, bias=False)
@@ -79,12 +89,13 @@ class RoPE_EncoderLayer(nn.Module):
         #     hard_keep_decision = F.gumbel_softmax(distrib, hard=True)[:, :, :, 0:1]
 
         query, key, value = self.q_proj(query), self.k_proj(source), self.v_proj(source)
-
-        # Positional encoding        
-        if self.rope:
-            query = self.rope_pos_enc(query)
-            key = self.rope_pos_enc(key)
+        hw_q, hw_k = query.shape[1:3], key.shape[1:3]
         query, key, value = map(lambda x: rearrange(x, 'n h w c -> n (h w) c'), [query, key, value])
+
+        # Positional encoding (one draw of the training-time coordinate augmentation for both grids)
+        if self.rope:
+            rope_q, rope_k = self.rope_pos_enc(hw_q, hw_k)
+            query, key = self.rope_pos_enc.rotate(query, rope_q), self.rope_pos_enc.rotate(key, rope_k)
 
         # multi-head attention handle padding mask
         m = self.attention(query, key, value, hard_mask, bias = bias)
@@ -104,7 +115,7 @@ class RoPE_EncoderLayer(nn.Module):
 class LocalFeatureTransformer(nn.Module):
     """A Local Feature Transformer (LoFTR) module."""
 
-    def __init__(self, config):
+    def __init__(self, config, pe=None):
         super(LocalFeatureTransformer, self).__init__()
         
         self.full_config = config
@@ -118,9 +129,9 @@ class LocalFeatureTransformer(nn.Module):
 
 
         self_layer = RoPE_EncoderLayer(config['d_model'], config['nhead'], config['agg_size0'], config['agg_size1'],
-                                            config['no_flash'], config['rope'], config['npe'], self.fp32)
+                                            config['no_flash'], config['rope'], self.fp32, pe=pe)
         cross_layer = RoPE_EncoderLayer(config['d_model'], config['nhead'], config['agg_size0'], config['agg_size1'],
-                                            config['no_flash'], False, config['npe'], self.fp32)
+                                            config['no_flash'], False, self.fp32)
         self.layers = nn.ModuleList([copy.deepcopy(self_layer) if _ == 'self' else copy.deepcopy(cross_layer) for _ in self.layer_names])
         self._reset_parameters()
 
@@ -163,7 +174,7 @@ class LocalFeatureTransformer(nn.Module):
 class EventSpatialTransformer(nn.Module):
     """Event spatial temporal transformer."""
 
-    def __init__(self, config):
+    def __init__(self, config, pe=None):
         super(EventSpatialTransformer, self).__init__()
         
         self.full_config = config
@@ -177,7 +188,7 @@ class EventSpatialTransformer(nn.Module):
         self.rope = config['rope']
 
         self_layer = RoPE_EncoderLayer(config['d_model'], config['nhead'], config['agg_size0'], config['agg_size1'],
-                                            config['no_flash'], config['rope'], config['npe'], self.fp32, event_token_prune=False)
+                                            config['no_flash'], config['rope'], self.fp32, event_token_prune=False, pe=pe)
         self_tmp_layer = Full_RoPE_EncoderLayer(config['d_model'], config['nhead'],config['seq_len'],
                                              config['rope'], config['t_npe'], self.fp32)
         
