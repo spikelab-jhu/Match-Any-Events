@@ -157,11 +157,13 @@ python evaluate.py --test_set ecm --repre event_stack --ecm_dir ./data/ECM --ckp
 
 ## Citation
 ```bibtex
-@article{zhang2026match,
-  title={Match-Any-Events: Zero-Shot Motion-Robust Feature Matching Across Wide Baselines for Event Cameras},
+@inproceedings{zhang2026match,
+  title={Match-any-events: Zero-shot motion-robust feature matching across wide baselines for event cameras},
   author={Zhang, Ruijun and Su, Hang and Daniilidis, Kostas and Wang, Ziyun},
-  journal={arXiv preprint arXiv:2604.18744},
-  year={2026}
+  booktitle={European Conference on Computer Vision},
+  pages={317--337},
+  year={2026},
+  organization={Springer}
 }
 ```
 
